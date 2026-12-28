@@ -14,6 +14,7 @@ The repo adds a few improvements over the original repo [anabolyc/Tamagotchi](ht
 * added `ESP32` platform
 * added experimental deepsleep feature for `ESP32` and `ESP8266`
 * flexible button configuration
+* added support for ESP32-C3 boards with an on-board 0.42" OLED
 
 ## Build
 
@@ -29,6 +30,7 @@ Select your desired plattform:
 * nanoatmega328
 * esp8266
 * esp32
+* esp32c3_oled042 (default)
 
 
 and use the `build` task to build for the selected platform. Next run `Upload` or `Upload and Monitor` to upload the firmware to the connected board.
@@ -50,6 +52,36 @@ and use the `build` task to build for the selected platform. Next run `Upload` o
 
 The firmware supports the `ESP8266` platform too, please connect the `RST` and `D0` pin to enable the deepsleep feature.
 
+
+### ESP32-C3 with on-board 0.42" OLED
+
+The `esp32c3_oled042` environment targets the small ESP32-C3 boards with a built-in 72x40 `SSD1306` display. Only the buttons and, optionally, a buzzer have to be connected:
+
+| FROM ESP32-C3 | TO COMPONENT                          |
+|---------------|---------------------------------------|
+| GPIO0         | LEFT BUTTON (other side to GND)       |
+| GPIO1         | MIDDLE BUTTON (other side to GND)     |
+| GPIO3         | RIGHT BUTTON (other side to GND)      |
+| GPIO10        | [OPTIONAL] PASSIVE BUZZER             |
+| GPIO5, GPIO6  | SDA, SCL (ON-BOARD DISPLAY, reserved) |
+
+The internal pull-ups are used, so no resistors are needed for the buttons.
+
+![Simulated screens](images/esp32c3_oled042_screens.png)
+
+* The emulation runs at the speed of the original device.
+* The state is saved every 2 minutes. The pet does not age while the board is powered off.
+* The selected icon is shown inverted, the attention icon only appears while the pet is calling.
+* Add `-D OLED_ROTATE_180` to the `build_flags` to turn the display upside down.
+* Deepsleep is not enabled for this board.
+
+The buttons can also be operated over the USB serial port (115200 baud), by sending these characters:
+
+| BUTTON | PRESS | RELEASE |
+|--------|-------|---------|
+| LEFT   | `1`   | `2`     |
+| MIDDLE | `3`   | `4`     |
+| RIGHT  | `5`   | `6`     |
 
 ### Case
 
@@ -75,8 +107,8 @@ For the example build the following parts were used:
 ## Game notes
 
 - To activate your pet, you have to configure the clock by pressing the middle button. Otherwise, your pet will not alive.
-- A long click on "middle" button for 5 seconds, will reset memory back to egg state
-- A long click on "left" button for 5 seconds, will enter the deepsleep mode for 10 minutes
+- A long click on "middle" button for 5 seconds, will reset memory back to egg state (10 seconds on `esp32c3_oled042`)
+- A long click on "left" button for 5 seconds, will enter the deepsleep mode for 10 minutes (not on `esp32c3_oled042`)
 
 
 

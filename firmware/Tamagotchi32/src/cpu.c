@@ -28,7 +28,9 @@
 #include "rom_12bit.h"
 
 
-#define CPU_SPEED_RATIO      0
+#ifndef CPU_SPEED_RATIO
+#define CPU_SPEED_RATIO      0 // 0 = as fast as possible, 1 = real speed
+#endif
 #define TICK_FREQUENCY        32768 // Hz
 
 #define TIMER_1HZ_PERIOD      32768 // in ticks
