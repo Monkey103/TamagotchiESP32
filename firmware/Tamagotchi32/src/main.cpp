@@ -29,8 +29,16 @@
 #include "savestate.h"
 #endif
 
-#if defined(ESP32)
-#include "Tone32.h"
+#if defined(CPU_SPEED_RATIO) && CPU_SPEED_RATIO > 0
+#define REALTIME_EMULATION
+/* 2^20 Hz is an exact multiple of the 32768 Hz CPU clock, so pacing never drifts */
+#define TIMESTAMP_FREQ 1048576UL
+#else
+#define TIMESTAMP_FREQ 1000000UL
+#endif
+
+#ifndef RESET_HOLD_MS
+#define RESET_HOLD_MS (AUTO_SAVE_MINUTES * 1000)
 #endif
 
 /***** Set display orientation, U8G2_MIRROR_VERTICAL is not supported *****/
@@ -38,6 +46,18 @@
 // #define U8G2_LAYOUT_ROTATE_180
 // #define U8G2_LAYOUT_MIRROR
 /**************************************************************************/
+
+#if defined(BOARD_ESP32C3_OLED_042)
+/* On-board 0.42" 72x40 panel. Build with -D OLED_ROTATE_180 to turn it upside down. */
+#define PIN_OLED_SDA 5
+#define PIN_OLED_SCL 6
+#ifdef OLED_ROTATE_180
+#define OLED_ROTATION U8G2_R2
+#else
+#define OLED_ROTATION U8G2_R0
+#endif
+U8G2_SSD1306_72X40_ER_F_HW_I2C display(OLED_ROTATION, U8X8_PIN_NONE, PIN_OLED_SCL, PIN_OLED_SDA);
+#else
 
 #ifdef U8G2_LAYOUT_NORMAL
 U8G2_SSD1306_128X64_NONAME_2_HW_I2C display(U8G2_R0);
@@ -51,15 +71,24 @@ U8G2_SSD1306_128X64_NONAME_2_HW_I2C display(U8G2_R2);
 U8G2_SSD1306_128X64_NONAME_2_HW_I2C display(U8G2_MIRROR);
 #endif
 
-#if defined(ESP32)
+#endif // BOARD_ESP32C3_OLED_042
+
+#if defined(BOARD_ESP32C3_OLED_042)
+/* Buttons connect the pin to GND, the internal pull-ups are used.
+ * GPIO 2, 8 and 9 are avoided as they select the boot mode. */
+#define PIN_BTN_L 0
+#define PIN_BTN_M 1
+#define PIN_BTN_R 3
+#define PIN_BUZZER 10
+#define BUTTON_PIN_MODE INPUT_PULLUP
+#define BUZZER_CHANNEL 0
+#elif defined(ESP32)
 #define PIN_BTN_L 18
 #define PIN_BTN_M 19
 #define PIN_BTN_R 23
 #define PIN_BUZZER 15
 #define BUZZER_CHANNEL 0
-#define TONE_CHANNEL 15
-
-#if defined(ESP8266)
+#elif defined(ESP8266)
 #define PIN_BTN_L 12
 #define PIN_BTN_M 13
 #define PIN_BTN_R 15
@@ -69,6 +98,10 @@ U8G2_SSD1306_128X64_NONAME_2_HW_I2C display(U8G2_MIRROR);
 #define PIN_BTN_M 3
 #define PIN_BTN_R 4
 #define PIN_BUZZER 9
+#endif
+
+#ifndef BUTTON_PIN_MODE
+#define BUTTON_PIN_MODE INPUT
 #endif
 
 #if defined(ESP32)
@@ -90,6 +123,8 @@ void esp32_tone(uint8_t pin, unsigned int frequency, unsigned long duration, uin
 #endif
 
 void displayTama();
+void enter_deepsleep(uint32_t _ms);
+static timestamp_t hal_get_timestamp(void);
 
 /**** TamaLib Specific Variables ****/
 static uint16_t current_freq = 0;
@@ -116,7 +151,12 @@ static void hal_sleep_until(timestamp_t ts)
   int32_t remaining = (int32_t)(ts - hal_get_timestamp());
   if (remaining > 0)
   {
-#ifdef ENABLE_DEEPSLEEP
+#if defined(REALTIME_EMULATION)
+    /* Let the CPU run up to 2 ms ahead, then sleep, instead of busy waiting */
+    uint32_t ms = (uint32_t)remaining / (TIMESTAMP_FREQ / 1000);
+    if (ms >= 2)
+      delay(ms);
+#elif defined(ENABLE_DEEPSLEEP)
     enter_deepsleep(remaining);
 #endif
   }
@@ -124,7 +164,12 @@ static void hal_sleep_until(timestamp_t ts)
 
 static timestamp_t hal_get_timestamp(void)
 {
+#if defined(REALTIME_EMULATION)
+  /* us * 2^20 / 10^6, reduced to avoid overflows */
+  return (timestamp_t)((uint64_t)esp_timer_get_time() * 16384 / 15625);
+#else
   return millis() * (1000 / SPEED_DIVIDER);
+#endif
 }
 
 static void hal_update_screen(void)
@@ -187,68 +232,33 @@ static void hal_play_frequency(bool_t en)
 #endif
 }
 
-static bool_t button4state = 0;
+/* Buttons held through the serial debug input */
+static bool_t serial_pressed[3] = {0};
+
+static void update_button(button_t btn, uint8_t pin)
+{
+  bool pressed = serial_pressed[btn] || digitalRead(pin) == BUTTON_VOLTAGE_LEVEL_PRESSED;
+  hw_set_button(btn, pressed ? BTN_STATE_PRESSED : BTN_STATE_RELEASED);
+}
 
 static int hal_handler(void)
 {
 #ifdef ENABLE_SERIAL_DEBUG_INPUT
+  /* '1'/'2' press/release left, '3'/'4' middle, '5'/'6' right */
   if (Serial.available() > 0)
   {
     int incomingByte = Serial.read();
-    Serial.println(incomingByte, DEC);
-    if (incomingByte == 49)
+    if (incomingByte >= '1' && incomingByte <= '6')
     {
-      hw_set_button(BTN_LEFT, BTN_STATE_PRESSED);
-    }
-    else if (incomingByte == 50)
-    {
-      hw_set_button(BTN_LEFT, BTN_STATE_RELEASED);
-    }
-    else if (incomingByte == 51)
-    {
-      hw_set_button(BTN_MIDDLE, BTN_STATE_PRESSED);
-    }
-    else if (incomingByte == 52)
-    {
-      hw_set_button(BTN_MIDDLE, BTN_STATE_RELEASED);
-    }
-    else if (incomingByte == 53)
-    {
-      hw_set_button(BTN_RIGHT, BTN_STATE_PRESSED);
-    }
-    else if (incomingByte == 54)
-    {
-      hw_set_button(BTN_RIGHT, BTN_STATE_RELEASED);
+      Serial.println(incomingByte, DEC);
+      serial_pressed[(incomingByte - '1') / 2] = ((incomingByte - '1') % 2) == 0;
     }
   }
 #endif
 
-  if (digitalRead(PIN_BTN_L) == BUTTON_VOLTAGE_LEVEL_PRESSED)
-  {
-    hw_set_button(BTN_LEFT, BTN_STATE_PRESSED);
-  }
-  else
-  {
-    hw_set_button(BTN_LEFT, BTN_STATE_RELEASED);
-  }
-
-  if (digitalRead(PIN_BTN_M) == BUTTON_VOLTAGE_LEVEL_PRESSED)
-  {
-    hw_set_button(BTN_MIDDLE, BTN_STATE_PRESSED);
-  }
-  else
-  {
-    hw_set_button(BTN_MIDDLE, BTN_STATE_RELEASED);
-  }
-
-  if (digitalRead(PIN_BTN_R) == BUTTON_VOLTAGE_LEVEL_PRESSED)
-  {
-    hw_set_button(BTN_RIGHT, BTN_STATE_PRESSED);
-  }
-  else
-  {
-    hw_set_button(BTN_RIGHT, BTN_STATE_RELEASED);
-  }
+  update_button(BTN_LEFT, PIN_BTN_L);
+  update_button(BTN_MIDDLE, PIN_BTN_M);
+  update_button(BTN_RIGHT, PIN_BTN_R);
   return 0;
 }
 
@@ -265,6 +275,9 @@ static hal_t hal = {
     .handler = &hal_handler,
 };
 
+#if defined(BOARD_ESP32C3_OLED_042)
+#include "display_72x40.h"
+#else
 void drawTriangle(uint8_t x, uint8_t y)
 {
   // display.drawLine(x,y,x+6,y);
@@ -362,6 +375,8 @@ void displayTama()
 #endif
 }
 
+#endif // BOARD_ESP32C3_OLED_042
+
 #ifdef ENABLE_DUMP_STATE_TO_SERIAL_WHEN_START
 void dumpStateToSerial()
 {
@@ -415,20 +430,26 @@ uint8_t reverseBits(uint8_t num)
 void setup()
 {
   Serial.begin(SERIAL_BAUD);
-
-  pinMode(PIN_BTN_L, INPUT);
-  pinMode(PIN_BTN_M, INPUT);
-  pinMode(PIN_BTN_R, INPUT);
-
-#if defined(ESP32)
-  ledcSetup(BUZZER_CHANNEL, NOTE_C4, 8);
+#if defined(BOARD_ESP32C3_OLED_042)
+  Serial.setTxTimeoutMs(0); // USB serial: never stall when no PC is listening
 #endif
 
+  pinMode(PIN_BTN_L, BUTTON_PIN_MODE);
+  pinMode(PIN_BTN_M, BUTTON_PIN_MODE);
+  pinMode(PIN_BTN_R, BUTTON_PIN_MODE);
+
+#if defined(ESP32)
+  ledcSetup(BUZZER_CHANNEL, 262, 8);
+#endif
+
+#if defined(BOARD_ESP32C3_OLED_042)
+  display.setBusClock(400000);
+#endif
   display.begin();
 
   tamalib_register_hal(&hal);
   tamalib_set_framerate(TAMA_DISPLAY_FRAMERATE);
-  tamalib_init(1000000);
+  tamalib_init(TIMESTAMP_FREQ);
 
 #if defined(ENABLE_AUTO_SAVE_STATUS) || defined(ENABLE_LOAD_STATE_FROM_EEPROM)
   initEEPROM();
@@ -452,72 +473,63 @@ void setup()
 #endif
 }
 
-uint32_t right_long_press_started = 0;
-
-void upload_state()
+void enter_deepsleep(uint32_t _ms)
 {
-}
-
-void enter_deepsleep(int _ms)
-{
-#ifndef
-  return;
-#endif
+#ifdef ENABLE_DEEPSLEEP
   // save CURRENT STATE
   saveStateToEEPROM(&cpuState);
-
 
   //DISABLE DISPLAY
   display.clear();
 
   // ENTER DEEPSLEEP
 #if defined(ESP32)
-  esp_sleep_enable_timer_wakeup(_ms * 1000);
+  esp_sleep_enable_timer_wakeup((uint64_t)_ms * 1000);
   esp_deep_sleep_start();
 #elif defined(ESP8266)
-  ESP.deepSleep(_ms * 1000);
+  ESP.deepSleep((uint64_t)_ms * 1000);
   yield();
 #endif
+#endif
+}
+
+/* True once the button has been held down continuously for hold_ms */
+static bool held_for(uint8_t pin, uint32_t &released_at, uint32_t hold_ms)
+{
+  if (digitalRead(pin) != BUTTON_VOLTAGE_LEVEL_PRESSED)
+  {
+    released_at = millis();
+    return false;
+  }
+  return millis() - released_at > hold_ms;
 }
 
 void loop()
 {
   tamalib_mainloop_step_by_step();
 #ifdef ENABLE_AUTO_SAVE_STATUS
-  if ((millis() - lastSaveTimestamp) > (AUTO_SAVE_MINUTES * 60 * 1000))
+  if ((millis() - lastSaveTimestamp) > (AUTO_SAVE_MINUTES * 60UL * 1000UL))
   {
     lastSaveTimestamp = millis();
     saveStateToEEPROM(&cpuState);
   }
 
-  if (digitalRead(PIN_BTN_M) == BUTTON_VOLTAGE_LEVEL_PRESSED)
+  // Long press on the middle button: start over with a new egg
+  static uint32_t middle_released_at = 0;
+  if (held_for(PIN_BTN_M, middle_released_at, RESET_HOLD_MS))
   {
-    if (millis() - right_long_press_started > AUTO_SAVE_MINUTES * 1000)
-    {
-      eraseStateFromEEPROM();
+    eraseStateFromEEPROM();
 #if defined(ESP8266) || defined(ESP32)
-      ESP.restart();
+    ESP.restart();
 #endif
-    }
   }
-  else if (digitalRead(PIN_BTN_R) == BUTTON_VOLTAGE_LEVEL_PRESSED)
+
+#ifdef ENABLE_DEEPSLEEP
+  static uint32_t left_released_at = 0;
+  if (held_for(PIN_BTN_L, left_released_at, AUTO_SAVE_MINUTES * 1000))
   {
-    if (millis() - right_long_press_started > AUTO_SAVE_MINUTES * 1000)
-    {
-#if defined(ESP8266) || defined(ESP32)
-      upload_state();
-#endif
-    }
+    enter_deepsleep(DEEPSLEEP_INTERVAL * 1000UL);
   }
-  else if (digitalRead(PIN_BT_L) == BUTTON_VOLTAGE_LEVEL_PRESSED)
-  {
-    if (millis() - right_long_press_started > AUTO_SAVE_MINUTES * 1000)
-    {
-      enter_deepsleep(DEEPSLEEP_INTERVAL * 1000);
-    }
-    else
-    {
-      right_long_press_started = millis();
-    }
 #endif
-  }
+#endif
+}
