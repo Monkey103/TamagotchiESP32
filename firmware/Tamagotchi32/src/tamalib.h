@@ -51,7 +51,7 @@ typedef enum {
 #endif
 
 //void tamalib_release(void);
-bool_t tamalib_init(u32_t freq);
+bool_t tamalib_init(const u12_t *program, u32_t freq);
 //bool_t tamalib_init( breakpoint_t *breakpoints, u32_t freq);
 
 

@@ -3,3 +3,5 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+# Generated from a ROM dump by tools/bin2rom.py, not to be published
+src/rom.h

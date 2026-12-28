@@ -1,5 +1,5 @@
 /*
- * ArduinoGotchi - A real Tamagotchi emulator for Arduino ESP32
+ * ArduinoGotchi - A real Tamagotchi emulator for Arduino ESP32, running the 1997 Digimon V-Pet Ver. 3
  *
  * Copyright (C) 2022 Gary Kwok - Arduino Uno Implementation
  * Copyright (C) 2022 Marcel Ochsendorf - ESP32 Plattform Support
@@ -24,14 +24,17 @@
 
 #include "tamalib.h"
 #include "hw.h"
-#include "bitmaps.h"
+#include "icons.h"
+#if !__has_include("rom.h")
+#error "src/rom.h is missing, generate it from your own ROM dump with tools/bin2rom.py (see README.md)"
+#endif
+#include "rom.h"
 #if defined(ENABLE_AUTO_SAVE_STATUS) || defined(ENABLE_LOAD_STATE_FROM_EEPROM)
 #include "savestate.h"
 #endif
 
-#if defined(CPU_SPEED_RATIO) && CPU_SPEED_RATIO > 0
-#define REALTIME_EMULATION
-/* 2^20 Hz is an exact multiple of the 32768 Hz CPU clock, so pacing never drifts */
+#if defined(ESP32)
+/* 2^20 Hz is an exact multiple of the 32768 Hz CPU clock */
 #define TIMESTAMP_FREQ 1048576UL
 #else
 #define TIMESTAMP_FREQ 1000000UL
@@ -127,13 +130,12 @@ void enter_deepsleep(uint32_t _ms);
 static timestamp_t hal_get_timestamp(void);
 
 /**** TamaLib Specific Variables ****/
-static uint16_t current_freq = 0;
+static uint16_t current_freq = 4096; // in Hz, the CPU default
+static bool_t is_playing = 0;
 static bool_t matrix_buffer[LCD_HEIGHT][LCD_WIDTH / 8] = {{0}};
 // static byte runOnceBool = 0;
 static bool_t icon_buffer[ICON_NUM] = {0};
-static cpu_state_t cpuState;
 static unsigned long lastSaveTimestamp = 0;
-static long last_interaction = 0;
 /************************************/
 
 static void hal_halt(void)
@@ -141,9 +143,20 @@ static void hal_halt(void)
   // Serial.println("Halt!");
 }
 
-static void hal_log(log_level_t level, char *buff, ...)
+static bool_t hal_is_log_enabled(log_level_t level)
 {
-  Serial.println(buff);
+  return level == LOG_ERROR;
+}
+
+static void hal_log(log_level_t level, const char *buff, ...)
+{
+  char line[96];
+  va_list args;
+
+  va_start(args, buff);
+  vsnprintf(line, sizeof(line), buff, args);
+  va_end(args);
+  Serial.print(line);
 }
 
 static void hal_sleep_until(timestamp_t ts)
@@ -151,24 +164,20 @@ static void hal_sleep_until(timestamp_t ts)
   int32_t remaining = (int32_t)(ts - hal_get_timestamp());
   if (remaining > 0)
   {
-#if defined(REALTIME_EMULATION)
     /* Let the CPU run up to 2 ms ahead, then sleep, instead of busy waiting */
     uint32_t ms = (uint32_t)remaining / (TIMESTAMP_FREQ / 1000);
     if (ms >= 2)
       delay(ms);
-#elif defined(ENABLE_DEEPSLEEP)
-    enter_deepsleep(remaining);
-#endif
   }
 }
 
 static timestamp_t hal_get_timestamp(void)
 {
-#if defined(REALTIME_EMULATION)
+#if defined(ESP32)
   /* us * 2^20 / 10^6, reduced to avoid overflows */
   return (timestamp_t)((uint64_t)esp_timer_get_time() * 16384 / 15625);
 #else
-  return millis() * (1000 / SPEED_DIVIDER);
+  return micros();
 #endif
 }
 
@@ -201,35 +210,52 @@ static void hal_set_lcd_icon(u8_t icon, bool_t val)
   icon_buffer[icon] = val;
 }
 
+static void start_buzzer()
+{
+#ifdef ENABLE_TAMA_SOUND
+#if defined(ESP32)
+  esp32_tone(PIN_BUZZER, current_freq, 500, BUZZER_CHANNEL);
+#else
+  tone(PIN_BUZZER, current_freq);
+#endif
+#endif
+}
+
+static void stop_buzzer()
+{
+#ifdef ENABLE_TAMA_SOUND
+#if defined(ESP32)
+  esp32_noTone(PIN_BUZZER, BUZZER_CHANNEL);
+#else
+  noTone(PIN_BUZZER);
+#ifdef ENABLE_TAMA_SOUND_ACTIVE_LOW
+  digitalWrite(PIN_BUZZER, HIGH);
+#endif
+#endif
+#endif
+}
+
 static void hal_set_frequency(u32_t freq)
 {
-  current_freq = freq;
+  const uint16_t new_freq = (freq + 5) / 10; // TamaLIB uses dHz
+
+  if (new_freq == current_freq)
+    return;
+  current_freq = new_freq;
+  if (is_playing)
+    start_buzzer();
 }
 
 static void hal_play_frequency(bool_t en)
 {
-#ifdef ENABLE_TAMA_SOUND
+  en = !!en;
+  if (en == is_playing)
+    return;
+  is_playing = en;
   if (en)
-  {
-
-#if defined(ESP32)
-    esp32_tone(PIN_BUZZER, current_freq, 500, BUZZER_CHANNEL);
-#else
-    tone(PIN_BUZZER, current_freq);
-#endif
-  }
+    start_buzzer();
   else
-  {
-#if defined(ESP32)
-    esp32_noTone(PIN_BUZZER, BUZZER_CHANNEL);
-#else
-    noTone(PIN_BUZZER);
-#ifdef ENABLE_TAMA_SOUND_ACTIVE_LOW
-    digitalWrite(PIN_BUZZER, HIGH);
-#endif
-#endif
-  }
-#endif
+    stop_buzzer();
 }
 
 /* Buttons held through the serial debug input */
@@ -264,6 +290,7 @@ static int hal_handler(void)
 
 static hal_t hal = {
     .halt = &hal_halt,
+    .is_log_enabled = &hal_is_log_enabled,
     .log = &hal_log,
     .sleep_until = &hal_sleep_until,
     .get_timestamp = &hal_get_timestamp,
@@ -274,6 +301,24 @@ static hal_t hal = {
     .play_frequency = &hal_play_frequency,
     .handler = &hal_handler,
 };
+
+/* What the LCD shows, the CPU can turn everything on or off regardless of the display memory */
+static bool lcd_forced(bool val)
+{
+  if (hw_get_lcd_ctrl() & LCD_CTRL_ALL_OFF)
+    return false;
+  return val || (hw_get_lcd_ctrl() & LCD_CTRL_ALL_ON);
+}
+
+static bool lcd_pixel(uint8_t x, uint8_t y)
+{
+  return lcd_forced(matrix_buffer[y][x / 8] & (0b10000000 >> (x % 8)));
+}
+
+static bool lcd_icon(uint8_t icon)
+{
+  return lcd_forced(icon_buffer[icon]);
+}
 
 #if defined(BOARD_ESP32C3_OLED_042)
 #include "display_72x40.h"
@@ -291,9 +336,7 @@ void drawTamaRow(uint8_t tamaLCD_y, uint8_t ActualLCD_y, uint8_t thick)
   uint8_t i;
   for (i = 0; i < LCD_WIDTH; i++)
   {
-    uint8_t mask = 0b10000000;
-    mask = mask >> (i % 8);
-    if ((matrix_buffer[tamaLCD_y][i / 8] & mask) != 0)
+    if (lcd_pixel(i, tamaLCD_y))
     {
       display.drawBox(i + i + i + 16, ActualLCD_y, 2, thick);
     }
@@ -303,16 +346,13 @@ void drawTamaRow(uint8_t tamaLCD_y, uint8_t ActualLCD_y, uint8_t thick)
 void drawTamaSelection(uint8_t y)
 {
   uint8_t i;
-  for (i = 0; i < 7; i++)
+  for (i = 0; i < ICON_NUM; i++)
   {
-    if (icon_buffer[i])
+    if (lcd_icon(i))
       drawTriangle(i * 16 + 5, y);
-    display.drawXBMP(i * 16 + 4, y + 6, 16, 9, bitmaps + i * 18);
-  }
-  if (icon_buffer[7])
-  {
-    drawTriangle(7 * 16 + 5, y);
-    display.drawXBMP(7 * 16 + 4, y + 6, 16, 9, bitmaps + 7 * 18);
+    else if (i == ICON_CALL)
+      continue; // only shown while the pet is calling
+    display.drawXBMP(i * 16 + 5, y + 7, SMALL_ICON_SIZE, SMALL_ICON_SIZE, small_icons[i]);
   }
 }
 
@@ -377,56 +417,6 @@ void displayTama()
 
 #endif // BOARD_ESP32C3_OLED_042
 
-#ifdef ENABLE_DUMP_STATE_TO_SERIAL_WHEN_START
-void dumpStateToSerial()
-{
-  uint16_t i, count = 0;
-  char tmp[10];
-  cpu_get_state(&cpuState);
-  u4_t *memTemp = cpuState.memory;
-  uint8_t *cpuS = (uint8_t *)&cpuState;
-
-  Serial.println("");
-  Serial.println("static const uint8_t hardcodedState[] PROGMEM = {");
-  for (i = 0; i < sizeof(cpu_state_t); i++, count++)
-  {
-    sprintf(tmp, "0x%02X,", cpuS[i]);
-    Serial.print(tmp);
-    if ((count % 16) == 15)
-      Serial.println("");
-  }
-  for (i = 0; i < MEMORY_SIZE; i++, count++)
-  {
-    sprintf(tmp, "0x%02X,", memTemp[i]);
-    Serial.print(tmp);
-    if ((count % 16) == 15)
-      Serial.println("");
-  }
-  Serial.println("};");
-  /*
-    Serial.println("");
-    Serial.println("static const uint8_t bitmaps[] PROGMEM = {");
-    for(i=0;i<144;i++) {
-      sprintf(tmp, "0x%02X,", bitmaps_raw[i]);
-      Serial.print(tmp);
-      if ((i % 18)==17) Serial.println("");
-    }
-    Serial.println("};");  */
-}
-#endif
-
-uint8_t reverseBits(uint8_t num)
-{
-  uint8_t reverse_num = 0;
-  uint8_t i;
-  for (i = 0; i < 8; i++)
-  {
-    if ((num & (1 << i)))
-      reverse_num |= 1 << ((8 - 1) - i);
-  }
-  return reverse_num;
-}
-
 void setup()
 {
   Serial.begin(SERIAL_BAUD);
@@ -449,7 +439,7 @@ void setup()
 
   tamalib_register_hal(&hal);
   tamalib_set_framerate(TAMA_DISPLAY_FRAMERATE);
-  tamalib_init(TIMESTAMP_FREQ);
+  tamalib_init(g_program, TIMESTAMP_FREQ);
 
 #if defined(ENABLE_AUTO_SAVE_STATUS) || defined(ENABLE_LOAD_STATE_FROM_EEPROM)
   initEEPROM();
@@ -458,18 +448,12 @@ void setup()
 #ifdef ENABLE_LOAD_STATE_FROM_EEPROM
   if (validEEPROM())
   {
-    loadStateFromEEPROM(&cpuState);
+    loadStateFromEEPROM();
   }
   else
   {
     Serial.println(F("No magic number in state, skipping state restore"));
   }
-#elif ENABLE_LOAD_HARCODED_STATE_WHEN_START
-  loadHardcodedState();
-#endif
-
-#ifdef ENABLE_DUMP_STATE_TO_SERIAL_WHEN_START
-  dumpStateToSerial();
 #endif
 }
 
@@ -477,7 +461,7 @@ void enter_deepsleep(uint32_t _ms)
 {
 #ifdef ENABLE_DEEPSLEEP
   // save CURRENT STATE
-  saveStateToEEPROM(&cpuState);
+  saveStateToEEPROM();
 
   //DISABLE DISPLAY
   display.clear();
@@ -511,7 +495,7 @@ void loop()
   if ((millis() - lastSaveTimestamp) > (AUTO_SAVE_MINUTES * 60UL * 1000UL))
   {
     lastSaveTimestamp = millis();
-    saveStateToEEPROM(&cpuState);
+    saveStateToEEPROM();
   }
 
   // Long press on the middle button: start over with a new egg

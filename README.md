@@ -7,6 +7,16 @@
 ![Tamagotchi P1 Actual Devices](images/TamaP1_devices.jpg)
 
 
+## Digimon V-Pet Ver. 3
+
+This version runs the ROM of the 1997 Digimon V-Pet Ver. 3 (Epson E0C6S48) instead of the Tamagotchi P1 one.
+
+* The CPU core (`cpu.c`, `cpu.h`, `hal.h`) comes from upstream [TamaLIB](https://github.com/jcrona/tamalib), with the one-shot buzzer, the clock timer reset and the idle state of the link prong added.
+* `hw.c` holds the wiring of the Digimon LCD, which was checked against [this disassembly](https://github.com/willmcginnis/digimon-vpet-1997-disassembly).
+* The ROM is not included. Before building, generate `src/rom.h` from your own 16384 byte dump: `python tools/bin2rom.py digimonv3.bin src/rom.h` (from `firmware/Tamagotchi32`).
+* Battles through the link prong are not supported.
+* States saved by the Tamagotchi firmware are ignored, a new egg is started.
+
 ## Improvements
 
 The repo adds a few improvements over the original repo [anabolyc/Tamagotchi](https://github.com/anabolyc/Tamagotchi):
@@ -27,7 +37,6 @@ Open the `firmware/Tamagotchi32` folder as `Workspace-Folder`
 Open the Platformio by clicking on the Icon on the left sidebar.
 Select your desired plattform:
 
-* nanoatmega328
 * esp8266
 * esp32
 * esp32c3_oled042 (default)
@@ -106,7 +115,10 @@ For the example build the following parts were used:
 
 ## Game notes
 
-- To activate your pet, you have to configure the clock by pressing the middle button. Otherwise, your pet will not alive.
+- Left is A, middle is B and right is C.
+- To start, press B on the egg, set the hour with A and the minutes with B, then confirm with C. Press B to go back to the egg, it hatches about 5 minutes later.
+- A moves through the icons, B selects and C goes back.
+- Holding A while powering on starts the factory test of the original device, if there is no saved state.
 - A long click on "middle" button for 5 seconds, will reset memory back to egg state (10 seconds on `esp32c3_oled042`)
 - A long click on "left" button for 5 seconds, will enter the deepsleep mode for 10 minutes (not on `esp32c3_oled042`)
 

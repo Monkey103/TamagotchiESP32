@@ -27,6 +27,22 @@
 
 #define ICON_NUM			8
 
+/* In the order the A button goes through them, the last one is the attention icon */
+typedef enum {
+	ICON_STATUS = 0,
+	ICON_FEED,
+	ICON_TRAIN,
+	ICON_BATTLE,
+	ICON_FLUSH,
+	ICON_LIGHT,
+	ICON_MEDIC,
+	ICON_CALL,
+} icon_t;
+
+/* LCD control register bits */
+#define LCD_CTRL_ALL_ON		0x4
+#define LCD_CTRL_ALL_OFF	0x8
+
 typedef enum {
 	BTN_STATE_RELEASED = 0,
 	BTN_STATE_PRESSED,
@@ -47,10 +63,13 @@ bool_t hw_init(void);
 void hw_release(void);
 
 void hw_set_lcd_pin(u8_t seg, u8_t com, u8_t val);
+void hw_set_lcd_ctrl(u4_t val);
+u4_t hw_get_lcd_ctrl(void);
 void hw_set_button(button_t btn, btn_state_t state);
 
 void hw_set_buzzer_freq(u4_t freq);
 void hw_enable_buzzer(bool_t en);
+void hw_enable_buzzer_shot(bool_t en);
 
 #ifdef __cplusplus
 }

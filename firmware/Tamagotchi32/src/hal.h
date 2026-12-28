@@ -1,5 +1,5 @@
 /*
- * TamaLIB - A hardware agnostic Tamagotchi P1 emulation library
+ * TamaLIB - A hardware agnostic first-gen Tamagotchi emulation library
  *
  * Copyright (C) 2021 Jean-Christophe Rona <jc@rona.fr>
  *
@@ -31,6 +31,7 @@ typedef enum {
 	LOG_INFO	= (0x1 << 1),
 	LOG_MEMORY	= (0x1 << 2),
 	LOG_CPU		= (0x1 << 3),
+	LOG_INT		= (0x1 << 4),
 } log_level_t;
 
 /* The Hardware Abstraction Layer
@@ -41,8 +42,8 @@ typedef struct {
 	/* Memory allocation functions
 	 * NOTE: Needed only if breakpoints support is required.
 	 */
-	//void * (*malloc)(u32_t size);
-	//void (*free)(void *ptr);
+	void * (*malloc)(u32_t size);
+	void (*free)(void *ptr);
 
 	/* What to do if the CPU has halted
 	 */
@@ -51,8 +52,8 @@ typedef struct {
 	/* Log related function
 	 * NOTE: Needed only if log messages are required.
 	 */
-	//bool_t (*is_log_enabled)(log_level_t level);
-	void (*log)(log_level_t level, char *buff, ...);
+	bool_t (*is_log_enabled)(log_level_t level);
+	void (*log)(log_level_t level, const char *buff, ...);
 
 	/* Clock related functions
 	 * NOTE: Timestamps granularity is configured with tamalib_init(), an accuracy
@@ -72,7 +73,7 @@ typedef struct {
 	void (*set_lcd_icon)(u8_t icon, bool_t val);
 
 	/* Sound related functions
-	 * NOTE: set_frequency() changes the output frequency of the sound, while
+	 * NOTE: set_frequency() changes the output frequency of the sound in dHz, while
 	 * play_frequency() decides whether the sound should be heard or not.
 	 */
 	void (*set_frequency)(u32_t freq);

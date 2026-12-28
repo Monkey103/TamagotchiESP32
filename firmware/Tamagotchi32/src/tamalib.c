@@ -23,6 +23,7 @@
 #include "hal.h"
 
 #define DEFAULT_FRAMERATE				3// fps
+#define STEPS_PER_LOOP				32
 
 static exec_mode_t exec_mode = EXEC_MODE_RUN;
 
@@ -37,13 +38,11 @@ static u8_t g_framerate = DEFAULT_FRAMERATE;
 hal_t *g_hal;
 
 
-bool_t tamalib_init(u32_t freq)
-//bool_t tamalib_init(breakpoint_t *breakpoints, u32_t freq)
+bool_t tamalib_init(const u12_t *program, u32_t freq)
 {
 	bool_t res = 0;
-  res |= cpu_init( freq);
 
-//	res |= cpu_init(program, breakpoints, freq);
+	res |= cpu_init(program, NULL, freq);
 	res |= hw_init();
 
 	ts_freq = freq;
@@ -146,26 +145,27 @@ void tamalib_mainloop(void)
 
 void tamalib_mainloop_step_by_step(void)
 {
-  timestamp_t ts;
+	timestamp_t ts;
+	u8_t i;
 
-  if (!g_hal->handler()) {
-    //tamalib_step();
+	if (g_hal->handler()) {
+		return;
+	}
 
-    if (exec_mode == EXEC_MODE_RUN) {
-      if (cpu_step()) {
-        exec_mode = EXEC_MODE_PAUSE;
-        step_depth = cpu_get_depth();
-      }
-    }
+	/* The handler and the screen do not need to be checked for each instruction.
+	 * A halted CPU takes about 5 ms to go through this.
+	 */
+	for (i = 0; i < STEPS_PER_LOOP && exec_mode == EXEC_MODE_RUN; i++) {
+		if (cpu_step()) {
+			exec_mode = EXEC_MODE_PAUSE;
+			step_depth = cpu_get_depth();
+		}
+	}
 
-
-    /* Update the screen @ g_framerate fps */
-    ts = g_hal->get_timestamp();
-    
-    if (ts - screen_ts >= ts_freq/g_framerate) {
-    //if (ts - screen_ts >= ts_freq/DEFAULT_FRAMERATE) {
-      screen_ts = ts;
-      g_hal->update_screen();
-    }
-  }
+	/* Update the screen @ g_framerate fps */
+	ts = g_hal->get_timestamp();
+	if (ts - screen_ts >= ts_freq/g_framerate) {
+		screen_ts = ts;
+		g_hal->update_screen();
+	}
 }
