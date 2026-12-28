@@ -14,6 +14,7 @@ This version runs the ROM of the 1997 Digimon V-Pet Ver. 3 (Epson E0C6S48) inste
 * The CPU core (`cpu.c`, `cpu.h`, `hal.h`) comes from upstream [TamaLIB](https://github.com/jcrona/tamalib), with the one-shot buzzer, the clock timer reset and the idle state of the link prong added.
 * `hw.c` holds the wiring of the Digimon LCD, which was checked against [this disassembly](https://github.com/willmcginnis/digimon-vpet-1997-disassembly).
 * The ROM is not included. Before building, generate `src/rom.h` from your own 16384 byte dump: `python tools/bin2rom.py digimonv3.bin src/rom.h` (from `firmware/Tamagotchi32`).
+* The Japanese labels (status titles, age and weight units, feeding and light menus) are shown in English. The ROM is not modified, the labels are replaced when the screen is drawn, see `src/english.h`. Remove `-D ENGLISH_LABELS` from the `build_flags` to get the original ones.
 * Battles through the link prong are not supported.
 * States saved by the Tamagotchi firmware are ignored, a new egg is started.
 

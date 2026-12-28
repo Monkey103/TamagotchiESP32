@@ -25,6 +25,9 @@
 #include "tamalib.h"
 #include "hw.h"
 #include "icons.h"
+#ifdef ENGLISH_LABELS
+#include "english.h"
+#endif
 #if !__has_include("rom.h")
 #error "src/rom.h is missing, generate it from your own ROM dump with tools/bin2rom.py (see README.md)"
 #endif
@@ -310,9 +313,25 @@ static bool lcd_forced(bool val)
   return val || (hw_get_lcd_ctrl() & LCD_CTRL_ALL_ON);
 }
 
+/* The pixels being drawn, one row each with the leftmost pixel in the highest bit */
+static uint32_t lcd_frame[LCD_HEIGHT];
+
+static void prepare_frame()
+{
+  for (uint8_t y = 0; y < LCD_HEIGHT; y++)
+  {
+    lcd_frame[y] = 0;
+    for (uint8_t i = 0; i < LCD_WIDTH / 8; i++)
+      lcd_frame[y] = (lcd_frame[y] << 8) | matrix_buffer[y][i];
+  }
+#ifdef ENGLISH_LABELS
+  translate_frame(lcd_frame);
+#endif
+}
+
 static bool lcd_pixel(uint8_t x, uint8_t y)
 {
-  return lcd_forced(matrix_buffer[y][x / 8] & (0b10000000 >> (x % 8)));
+  return lcd_forced(lcd_frame[y] & (0x80000000UL >> x));
 }
 
 static bool lcd_icon(uint8_t icon)
@@ -359,6 +378,7 @@ void drawTamaSelection(uint8_t y)
 void displayTama()
 {
   uint8_t j;
+  prepare_frame();
   display.firstPage();
 #ifdef U8G2_LAYOUT_ROTATE_180
   drawTamaSelection(49);

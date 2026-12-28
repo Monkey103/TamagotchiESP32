@@ -11,6 +11,7 @@
 
 void displayTama()
 {
+  prepare_frame();
   display.clearBuffer();
 
   for (uint8_t y = 0; y < LCD_HEIGHT; y++)
