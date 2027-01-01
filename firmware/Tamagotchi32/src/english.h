@@ -32,6 +32,7 @@ static const glyph_t glyphs[] = {
   {'S', 3, {0b011, 0b100, 0b010, 0b001, 0b110}},
   {'T', 3, {0b111, 0b010, 0b010, 0b010, 0b010}},
   {'U', 3, {0b101, 0b101, 0b101, 0b101, 0b111}},
+  {'Y', 3, {0b101, 0b101, 0b010, 0b010, 0b010}},
   {'W', 5, {0b10001, 0b10001, 0b10101, 0b10101, 0b01010}},
 };
 
@@ -50,6 +51,9 @@ static const title_t titles[] = {
   {"DP", {0x00000000, 0x20044008, 0x79244410, 0x21144720, 0x5D124440, 0x41004E20, 0x41009510}},
   {"WIN", {0x40039100, 0x4040111C, 0x40739162, 0x40444902, 0x40E04102, 0x45508204, 0x38D30418}},
 };
+
+/* Shown after a battle that failed because of the connection, near the middle of the screen */
+static const uint32_t message_retry[LABEL_ROWS] = {0x00000000, 0x00A8E100, 0x00A80100, 0x00A8E200, 0x00AC2E00, 0x002A2200, 0x00484200};
 
 /* The two entries of the feeding and light menus, next to the arrow */
 #define MENU_MASK 0x00FFFFFFUL
@@ -124,6 +128,12 @@ static void translate_frame(uint32_t *frame)
       draw_label(frame, 0xFFFFFFFFUL, title.english, 0, 1);
       return;
     }
+  }
+
+  if (label_matches(frame, message_retry, 0xFFFFFFFFUL))
+  {
+    draw_label(frame, 0xFFFFFFFFUL, "RETRY", 6, 2);
+    return;
   }
 
   if (label_matches(frame, menu_food, MENU_MASK) && label_matches(frame + 8, menu_protein, MENU_MASK))

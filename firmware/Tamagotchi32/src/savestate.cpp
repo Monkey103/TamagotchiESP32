@@ -1,5 +1,8 @@
 #include <Arduino.h>
 #include <EEPROM.h>
+#if defined(ESP32)
+#include <Preferences.h>
+#endif
 #include "cpu.h"
 #include "savestate.h"
 
@@ -83,17 +86,21 @@ void initEEPROM()
 #endif
 }
 
-bool validEEPROM()
+static bool valid_state()
 {
-  EEPROM.get(0, saved);
   return saved.magic == SAVE_MAGIC && saved.version == SAVE_VERSION && saved.size == sizeof(saved_state_t);
 }
 
-void loadStateFromEEPROM()
+bool validEEPROM()
+{
+  EEPROM.get(0, saved);
+  return valid_state();
+}
+
+/* From saved to the CPU */
+static void apply_state()
 {
   state_t *cpu = cpu_get_state();
-
-  EEPROM.get(0, saved);
 
 #define LOAD_FIELD(name) *cpu->name = saved.name;
   FOR_EACH_FIELD(LOAD_FIELD)
@@ -112,6 +119,12 @@ void loadStateFromEEPROM()
   cpu_sync_ref_timestamp();
 }
 
+void loadStateFromEEPROM()
+{
+  EEPROM.get(0, saved);
+  apply_state();
+}
+
 void eraseStateFromEEPROM()
 {
   for (uint32_t i = 0; i < sizeof(saved_state_t); i++)
@@ -121,7 +134,8 @@ void eraseStateFromEEPROM()
 #endif
 }
 
-void saveStateToEEPROM()
+/* From the CPU to saved */
+static void collect_state()
 {
   state_t *cpu = cpu_get_state();
 
@@ -141,9 +155,52 @@ void saveStateToEEPROM()
     saved.interrupts[i].triggered = cpu->interrupts[i].triggered;
   }
   memcpy(saved.memory, cpu->memory, sizeof(saved.memory));
+}
 
+void saveStateToEEPROM()
+{
+  collect_state();
   EEPROM.put(0, saved);
 #if defined(ESP8266) || defined(ESP32)
   EEPROM.commit();
 #endif
 }
+
+#if defined(ESP32)
+#define BACKUP_NAMESPACE "digibackup"
+#define BACKUP_KEY "state"
+
+/* From the backup to saved */
+static bool read_backup()
+{
+  Preferences store;
+  if (!store.begin(BACKUP_NAMESPACE, true))
+    return false;
+  const size_t size = store.getBytes(BACKUP_KEY, &saved, sizeof(saved));
+  store.end();
+  return size == sizeof(saved) && valid_state();
+}
+
+bool backupState()
+{
+  Preferences store;
+  collect_state();
+  if (!store.begin(BACKUP_NAMESPACE, false))
+    return false;
+  const size_t size = store.putBytes(BACKUP_KEY, &saved, sizeof(saved));
+  store.end();
+  if (size != sizeof(saved) || !read_backup())
+    return false;
+
+  /* What was read back must be the current state */
+  return memcmp(saved.memory, cpu_get_state()->memory, sizeof(saved.memory)) == 0;
+}
+
+bool restoreStateFromBackup()
+{
+  if (!read_backup())
+    return false;
+  apply_state();
+  return true;
+}
+#endif

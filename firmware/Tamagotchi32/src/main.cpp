@@ -22,6 +22,10 @@
 #include <U8g2lib.h>
 #include <Wire.h>
 
+#if defined(ESP32)
+#include <driver/gpio.h>
+#endif
+
 #include "tamalib.h"
 #include "hw.h"
 #include "icons.h"
@@ -36,11 +40,10 @@
 #include "savestate.h"
 #endif
 
-#if defined(ESP32)
-/* 2^20 Hz is an exact multiple of the 32768 Hz CPU clock */
-#define TIMESTAMP_FREQ 1048576UL
-#else
 #define TIMESTAMP_FREQ 1000000UL
+
+#ifndef IRAM_ATTR
+#define IRAM_ATTR
 #endif
 
 #ifndef RESET_HOLD_MS
@@ -81,11 +84,13 @@ U8G2_SSD1306_128X64_NONAME_2_HW_I2C display(U8G2_MIRROR);
 
 #if defined(BOARD_ESP32C3_OLED_042)
 /* Buttons connect the pin to GND, the internal pull-ups are used.
- * GPIO 2, 8 and 9 are avoided as they select the boot mode. */
+ * GPIO 2, 8 and 9 select the boot mode: the button on GPIO 2 must not be
+ * held while the board is powered on or reset. */
 #define PIN_BTN_L 0
-#define PIN_BTN_M 1
-#define PIN_BTN_R 3
+#define PIN_BTN_M 2
+#define PIN_BTN_R 1
 #define PIN_BUZZER 10
+#define PIN_LINK 4 // to the signal prong of another pet, through a 1K resistor
 #define BUTTON_PIN_MODE INPUT_PULLUP
 #define BUZZER_CHANNEL 0
 #elif defined(ESP32)
@@ -139,7 +144,59 @@ static bool_t matrix_buffer[LCD_HEIGHT][LCD_WIDTH / 8] = {{0}};
 // static byte runOnceBool = 0;
 static bool_t icon_buffer[ICON_NUM] = {0};
 static unsigned long lastSaveTimestamp = 0;
+static timestamp_t last_timestamp = 0; // last reading of the clock
+static timestamp_t instruction_timestamp = 0; // when the current instruction should run
 /************************************/
+
+#include "speed.h"
+#ifdef PIN_LINK
+#include "link.h"
+#else
+static const bool link_busy = false;
+static uint32_t link_late_us = 0;
+static uint16_t link_late_pc = 0;
+static volatile bool link_packet_end = false;
+static bool link_answer_started = false;
+static void check_answer();
+static bool link_running_ahead = false;
+static bool link_active() { return false; }
+static void hal_set_link(link_state_t state) {}
+static bool_t hal_get_link(void) { return 1; }
+#endif
+
+#ifdef PIN_LINK
+static bool link_test = false;
+static volatile uint16_t link_trace_count = 0;
+static void IRAM_ATTR link_isr()
+{
+  const uint32_t us = (uint32_t)esp_timer_get_time();
+  const uint8_t level = gpio_get_level((gpio_num_t)PIN_LINK);
+  if (link_driven != LINK_RELEASED)
+    return;
+  portENTER_CRITICAL_ISR(&link_record_mux);
+  record_link(us, level);
+  portEXIT_CRITICAL_ISR(&link_record_mux);
+  trace_link(us, level, false);
+}
+#endif
+
+#ifdef PIN_LINK
+/* Selecting the range of the ADC resets the pin, without pull-up nor input: done in advance,
+ * then the pin is set up again. Reading the ADC afterwards leaves it alone. */
+static void prepare_link_pin()
+{
+  const adc1_channel_t channel = (adc1_channel_t)digitalPinToAnalogChannel(PIN_LINK);
+  detachInterrupt(PIN_LINK);
+  esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_12, ADC_WIDTH_BIT_12, 0, &link_calibration);
+  adc1_config_channel_atten(channel, ADC_ATTEN_DB_12); // up to about 2.5 V
+  adc1_get_raw(channel); // the first one takes longer
+  pinMode(PIN_LINK, INPUT_PULLUP);
+  attachInterrupt(PIN_LINK, link_isr, CHANGE);
+  delay(2);
+  link_trace_count = 0;    // what this caused is no exchange
+  link_record_full = true; // start again from the actual level
+}
+#endif
 
 static void hal_halt(void)
 {
@@ -162,9 +219,34 @@ static void hal_log(log_level_t level, const char *buff, ...)
   Serial.print(line);
 }
 
-static void hal_sleep_until(timestamp_t ts)
+/* Called for each instruction, and the ROM runs some of its code at 1 MHz: this must be fast */
+static void IRAM_ATTR hal_sleep_until(timestamp_t ts)
 {
+  instruction_timestamp = ts;
+
+  /* Already late according to the last reading of the clock, no need for a new one */
+  if ((int32_t)(ts - last_timestamp) <= 0)
+    return;
+
   int32_t remaining = (int32_t)(ts - hal_get_timestamp());
+  if (link_busy)
+  {
+    if (link_packet_end || link_answer_started)
+      check_answer();
+    /* The pulses on the link are as short as 1 ms: follow the clock exactly */
+    if (remaining >= 0)
+      link_running_ahead = false;
+    else if (!link_running_ahead && (uint32_t)-remaining > link_late_us)
+    {
+      link_late_us = -remaining;
+      link_late_pc = *cpu_get_state()->pc;
+    }
+    while (remaining > 0)
+      remaining = (int32_t)(ts - hal_get_timestamp());
+    return;
+  }
+  if (remaining < -(int32_t)(TIMESTAMP_FREQ / 10))
+    speed_behind = true;
   if (remaining > 0)
   {
     /* Let the CPU run up to 2 ms ahead, then sleep, instead of busy waiting */
@@ -174,19 +256,23 @@ static void hal_sleep_until(timestamp_t ts)
   }
 }
 
-static timestamp_t hal_get_timestamp(void)
+static timestamp_t IRAM_ATTR hal_get_timestamp(void)
 {
 #if defined(ESP32)
-  /* us * 2^20 / 10^6, reduced to avoid overflows */
-  return (timestamp_t)((uint64_t)esp_timer_get_time() * 16384 / 15625);
+  last_timestamp = (timestamp_t)esp_timer_get_time();
 #else
-  return micros();
+  last_timestamp = micros();
 #endif
+  return last_timestamp;
 }
 
 static void hal_update_screen(void)
 {
-  displayTama();
+  if (!link_active()) // sending a frame to the display takes longer than a pulse
+  {
+    cpu_refresh_lcd();
+    displayTama();
+  }
 }
 
 static void hal_set_lcd_matrix(u8_t x, u8_t y, bool_t val)
@@ -270,14 +356,63 @@ static void update_button(button_t btn, uint8_t pin)
   hw_set_button(btn, pressed ? BTN_STATE_PRESSED : BTN_STATE_RELEASED);
 }
 
+#if defined(ENABLE_SERIAL_DEBUG_INPUT) && defined(PIN_LINK)
+#define SERIAL_LINK_TEST
+#include "link_test.h"
+#elif defined(PIN_LINK)
+static void IRAM_ATTR trace_link(uint32_t us, uint8_t level, bool sent) {}
+#endif
+
+#if defined(ENABLE_SERIAL_DEBUG_INPUT) && defined(ENABLE_AUTO_SAVE_STATUS) && defined(ESP32)
+#define SERIAL_BACKUP
+static char backup_command = 0;
+
+/* 'B' saves the pet and makes a backup of it, 'R' goes back to the backup.
+ * In upper case, as both replace something for good. */
+static void run_backup_command()
+{
+  if (backup_command == 0 || link_active()) // writing takes too long for the link
+    return;
+
+  if (backup_command == 'B')
+  {
+    const bool done = backupState();
+    saveStateToEEPROM();
+    Serial.println(done ? "Backup saved" : "Backup FAILED");
+  }
+  else if (restoreStateFromBackup())
+  {
+    set_speed(1);
+    saveStateToEEPROM();
+    Serial.println("Backup restored");
+  }
+  else
+  {
+    Serial.println("No backup to restore");
+  }
+  backup_command = 0;
+  save_requested = false;
+  lastSaveTimestamp = millis();
+}
+#endif
+
 static int hal_handler(void)
 {
+  check_speed();
 #ifdef ENABLE_SERIAL_DEBUG_INPUT
   /* '1'/'2' press/release left, '3'/'4' middle, '5'/'6' right */
   if (Serial.available() > 0)
   {
     int incomingByte = Serial.read();
-    if (incomingByte >= '1' && incomingByte <= '6')
+#ifdef SERIAL_LINK_TEST
+    if (incomingByte == 'L')
+      toggle_link_test();
+#endif
+#ifdef SERIAL_BACKUP
+    if (incomingByte == 'B' || incomingByte == 'R')
+      backup_command = incomingByte;
+#endif
+    if (!handle_speed_command(incomingByte) && incomingByte >= '1' && incomingByte <= '6')
     {
       Serial.println(incomingByte, DEC);
       serial_pressed[(incomingByte - '1') / 2] = ((incomingByte - '1') % 2) == 0;
@@ -302,6 +437,8 @@ static hal_t hal = {
     .set_lcd_icon = &hal_set_lcd_icon,
     .set_frequency = &hal_set_frequency,
     .play_frequency = &hal_play_frequency,
+    .set_link = &hal_set_link,
+    .get_link = &hal_get_link,
     .handler = &hal_handler,
 };
 
@@ -447,6 +584,9 @@ void setup()
   pinMode(PIN_BTN_L, BUTTON_PIN_MODE);
   pinMode(PIN_BTN_M, BUTTON_PIN_MODE);
   pinMode(PIN_BTN_R, BUTTON_PIN_MODE);
+#ifdef PIN_LINK
+  prepare_link_pin();
+#endif
 
 #if defined(ESP32)
   ledcSetup(BUZZER_CHANNEL, 262, 8);
@@ -511,9 +651,16 @@ static bool held_for(uint8_t pin, uint32_t &released_at, uint32_t hold_ms)
 void loop()
 {
   tamalib_mainloop_step_by_step();
+#ifdef SERIAL_BACKUP
+  run_backup_command();
+#endif
+#ifdef SERIAL_LINK_TEST
+  run_link_test();
+#endif
 #ifdef ENABLE_AUTO_SAVE_STATUS
-  if ((millis() - lastSaveTimestamp) > (AUTO_SAVE_MINUTES * 60UL * 1000UL))
+  if (!link_active() && (save_requested || (millis() - lastSaveTimestamp) > (AUTO_SAVE_MINUTES * 60UL * 1000UL)))
   {
+    save_requested = false;
     lastSaveTimestamp = millis();
     saveStateToEEPROM();
   }

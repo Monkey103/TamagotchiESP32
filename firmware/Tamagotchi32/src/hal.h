@@ -34,6 +34,12 @@ typedef enum {
 	LOG_INT		= (0x1 << 4),
 } log_level_t;
 
+typedef enum {
+	LINK_LOW = 0,
+	LINK_HIGH = 1,
+	LINK_RELEASED = 2,
+} link_state_t;
+
 /* The Hardware Abstraction Layer
  * NOTE: This structure acts as an abstraction layer between TamaLIB and the OS/SDK.
  * All pointers MUST be implemented, but some implementations can be left empty.
@@ -78,6 +84,13 @@ typedef struct {
 	 */
 	void (*set_frequency)(u32_t freq);
 	void (*play_frequency)(bool_t en);
+
+	/* Link prong related functions
+	 * NOTE: set_link() is called when the CPU starts driving the line low or high, or
+	 * releases it. get_link() returns the level of the released line, 1 if nothing is connected.
+	 */
+	void (*set_link)(link_state_t state);
+	bool_t (*get_link)(void);
 
 	/* Event handler from the main app (if any)
 	 * NOTE: This function usually handles button related events, states loading/saving ...

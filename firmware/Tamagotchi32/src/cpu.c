@@ -21,6 +21,14 @@
 #include "hw.h"
 #include "hal.h"
 
+/* Runs for each instruction: kept in RAM, as the flash of the ESP32 is slow */
+#if defined(ESP32)
+#include <esp_attr.h>
+#define CPU_HOT					IRAM_ATTR
+#else
+#define CPU_HOT
+#endif
+
 /* Bitmask of log_level_t. Logging from the core is compiled out unless enabled here,
  * since it would otherwise cost a function call for each memory access.
  */
@@ -213,6 +221,7 @@ static u32_t tick_counter = 0;
 static u32_t ts_freq;
 static u8_t speed_ratio = CPU_SPEED_RATIO;
 static timestamp_t ref_ts;
+static timestamp_t run_ahead = 0; // to be taken off ref_ts
 
 /* One-shot buzzer output */
 static bool_t buzzer_shot = 0;
@@ -353,6 +362,12 @@ void cpu_sync_ref_timestamp(void)
 	ref_ts = g_hal->get_timestamp();
 }
 
+/* Makes the CPU run as fast as possible until it is ahead by this duration */
+void cpu_run_ahead(u32_t duration)
+{
+	run_ahead = duration;
+}
+
 static u4_t get_io(u12_t n)
 {
 	u4_t tmp;
@@ -460,11 +475,11 @@ static u4_t get_io(u12_t n)
 
 		case REG_P20_P23_IO_PORT:
 			/* I/O port (P20-P23) */
-			/* P20 is the link prong: an open drain line with a pull-up, high unless driven low */
-			if ((GET_IO_MEMORY(memory, REG_IO_CTRL) & 0x4) && !(GET_IO_MEMORY(memory, n) & 0x1)) {
-				return GET_IO_MEMORY(memory, n) & 0xE;
+			/* P20 is the link prong, read back from the latch while it is an output */
+			if (GET_IO_MEMORY(memory, REG_IO_CTRL) & 0x4) {
+				return GET_IO_MEMORY(memory, n);
 			}
-			return GET_IO_MEMORY(memory, n) | 0x1;
+			return (GET_IO_MEMORY(memory, n) & 0xE) | (g_hal->get_link() ? 0x1 : 0x0);
 
 		case REG_IO_CTRL:
 			/* I/O port direction */
@@ -626,7 +641,12 @@ static void set_io(u12_t n, u4_t v)
 
 		case REG_P20_P23_IO_PORT:
 		case REG_IO_CTRL:
-			/* Link prong, nothing is connected to it */
+			/* Link prong (P20), P20-P23 are outputs when bit 2 of the I/O control is set */
+			if (GET_IO_MEMORY(memory, REG_IO_CTRL) & 0x4) {
+				g_hal->set_link((GET_IO_MEMORY(memory, REG_P20_P23_IO_PORT) & 0x1) ? LINK_HIGH : LINK_LOW);
+			} else {
+				g_hal->set_link(LINK_RELEASED);
+			}
 			break;
 
 		case REG_LCD_CTRL:
@@ -707,6 +727,28 @@ static void set_lcd(u12_t n, u4_t v)
 	}
 }
 
+/* The LCD is only updated before it is shown: writing its pins one by one each time the ROM
+ * redraws the screen would take the CPU too long.
+ */
+static bool_t lcd_changed = 0;
+
+void cpu_refresh_lcd(void)
+{
+	u12_t n;
+
+	if (!lcd_changed) {
+		return;
+	}
+	lcd_changed = 0;
+
+	for (n = MEM_DISPLAY1_ADDR; n < (MEM_DISPLAY1_ADDR + MEM_DISPLAY1_SIZE); n++) {
+		set_lcd(n, GET_DISP1_MEMORY(memory, n));
+	}
+	for (n = MEM_DISPLAY2_ADDR; n < (MEM_DISPLAY2_ADDR + MEM_DISPLAY2_SIZE); n++) {
+		set_lcd(n, GET_DISP2_MEMORY(memory, n));
+	}
+}
+
 static u4_t get_memory(u12_t n)
 {
 	u4_t res = 0;
@@ -747,12 +789,12 @@ static void set_memory(u12_t n, u4_t v)
 	} else if (n >= MEM_DISPLAY1_ADDR && n < (MEM_DISPLAY1_ADDR + MEM_DISPLAY1_SIZE)) {
 		/* Display Memory 1 */
 		SET_DISP1_MEMORY(memory, n, v);
-		set_lcd(n, v);
+		lcd_changed = 1;
 		CPU_LOG(LOG_MEMORY, "Display Memory 1 - ");
 	} else if (n >= MEM_DISPLAY2_ADDR && n < (MEM_DISPLAY2_ADDR + MEM_DISPLAY2_SIZE)) {
 		/* Display Memory 2 */
 		SET_DISP2_MEMORY(memory, n, v);
-		set_lcd(n, v);
+		lcd_changed = 1;
 		CPU_LOG(LOG_MEMORY, "Display Memory 2 - ");
 	} else if (n >= MEM_IO_ADDR && n < (MEM_IO_ADDR + MEM_IO_SIZE)) {
 		/* I/O Memory */
@@ -788,6 +830,8 @@ void cpu_refresh_hw(void)
 			set_memory(n, GET_MEMORY(memory, n));
 		}
 	}
+
+	cpu_refresh_lcd();
 }
 
 static u4_t get_rq(u12_t rq)
@@ -2018,7 +2062,7 @@ static const u8_t op_lookup_table[4096] = {
 #endif
 
 
-static timestamp_t wait_for_cycles(timestamp_t since, u8_t cycles) {
+static timestamp_t CPU_HOT wait_for_cycles(timestamp_t since, u8_t cycles) {
 	timestamp_t deadline;
 	u32_t ticks_pending;
 	u32_t denom;
@@ -2043,7 +2087,8 @@ static timestamp_t wait_for_cycles(timestamp_t since, u8_t cycles) {
 	ts_remainder_accumulator += (u32_t)cycles * ts_freq;
 
 	/* Integer division truncates; remainder is kept to avoid drift over time */
-	deadline = since + (timestamp_t)(ts_remainder_accumulator / denom);
+	deadline = since + (timestamp_t)(ts_remainder_accumulator / denom) - run_ahead;
+	run_ahead = 0;
 	ts_remainder_accumulator %= denom;
 
 	g_hal->sleep_until(deadline);
@@ -2116,7 +2161,7 @@ static void print_state(u8_t op_num, u12_t op, u13_t addr)
 	CPU_LOG(LOG_CPU, " - PC = 0x%04X, SP = 0x%02X, NP = 0x%02X, X = 0x%03X, Y = 0x%03X, A = 0x%X, B = 0x%X, F = 0x%X\n", pc, sp, np, x, y, a, b, flags);
 }
 
-static void handle_timers(void)
+static void CPU_HOT handle_timers(void)
 {
 	/* Handle timers using the internal tick counter */
 	if (tick_counter - clk_timer_2hz_timestamp >= TIMER_2HZ_PERIOD) {
@@ -2301,7 +2346,7 @@ void cpu_release(void)
 {
 }
 
-int cpu_step(void)
+int CPU_HOT cpu_step(void)
 {
 	u12_t op;
 	u8_t i = 0;

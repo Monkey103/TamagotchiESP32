@@ -226,8 +226,10 @@ u32_t cpu_get_depth(void);
 void cpu_set_input_pin(pin_t pin, pin_state_t state);
 
 void cpu_sync_ref_timestamp(void);
+void cpu_run_ahead(u32_t duration);
 
 void cpu_refresh_hw(void);
+void cpu_refresh_lcd(void);
 
 void cpu_reset(void);
 

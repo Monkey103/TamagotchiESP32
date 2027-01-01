@@ -11,11 +11,11 @@
 
 This version runs the ROM of the 1997 Digimon V-Pet Ver. 3 (Epson E0C6S48) instead of the Tamagotchi P1 one.
 
-* The CPU core (`cpu.c`, `cpu.h`, `hal.h`) comes from upstream [TamaLIB](https://github.com/jcrona/tamalib), with the one-shot buzzer, the clock timer reset and the idle state of the link prong added.
+* The CPU core (`cpu.c`, `cpu.h`, `hal.h`) comes from upstream [TamaLIB](https://github.com/jcrona/tamalib), with the one-shot buzzer, the clock timer reset and the link prong added.
 * `hw.c` holds the wiring of the Digimon LCD, which was checked against [this disassembly](https://github.com/willmcginnis/digimon-vpet-1997-disassembly).
 * The ROM is not included. Before building, generate `src/rom.h` from your own 16384 byte dump: `python tools/bin2rom.py digimonv3.bin src/rom.h` (from `firmware/Tamagotchi32`).
 * The Japanese labels (status titles, age and weight units, feeding and light menus) are shown in English. The ROM is not modified, the labels are replaced when the screen is drawn, see `src/english.h`. Remove `-D ENGLISH_LABELS` from the `build_flags` to get the original ones.
-* Battles through the link prong are not supported.
+* The ESP32-C3 board can battle through the link prong on GPIO4, see [below](#battles). It has worked with a real Digital Monster Ver. 20th.
 * States saved by the Tamagotchi firmware are ignored, a new egg is started.
 
 ## Improvements
@@ -70,12 +70,18 @@ The `esp32c3_oled042` environment targets the small ESP32-C3 boards with a built
 | FROM ESP32-C3 | TO COMPONENT                          |
 |---------------|---------------------------------------|
 | GPIO0         | LEFT BUTTON (other side to GND)       |
-| GPIO1         | MIDDLE BUTTON (other side to GND)     |
-| GPIO3         | RIGHT BUTTON (other side to GND)      |
+| GPIO2         | MIDDLE BUTTON (other side to GND)     |
+| GPIO1         | RIGHT BUTTON (other side to GND)      |
 | GPIO10        | [OPTIONAL] PASSIVE BUZZER             |
+| GPIO4         | [OPTIONAL] LINK PRONG (through a 1K resistor) |
 | GPIO5, GPIO6  | SDA, SCL (ON-BOARD DISPLAY, reserved) |
 
-The internal pull-ups are used, so no resistors are needed for the buttons.
+#### Battles
+Connect GPIO4 to the signal prong of the other device through a 1K resistor, and GND to its ground prong. Nothing else must be connected, each device keeps its own power supply. The other device must use the 2-prong protocol of the original V-Pet and signal at about 3 V, like the Digital Monster Ver. 20th in its "Other" battle mode. Its prong must not get more than 3 V: the firmware only pushes the line up to about 2.4 V and then lets go of it, other firmware on this pin may not.
+
+Both pets must be at least a Child. Select the battle icon and press the middle button to get ready, then press it again to start, or let the other device start. The display pauses for about a second while the devices talk.
+
+The internal pull-ups are used, so no resistors are needed for the buttons. GPIO2 also selects the boot mode: do not hold the middle button while powering on or resetting the board, or it may not start.
 
 ![Simulated screens](images/esp32c3_oled042_screens.png)
 
@@ -92,6 +98,29 @@ The buttons can also be operated over the USB serial port (115200 baud), by send
 | LEFT   | `1`   | `2`     |
 | MIDDLE | `3`   | `4`     |
 | RIGHT  | `5`   | `6`     |
+
+The speed of the emulation can be changed in the same way, for example to let a pet grow up:
+
+| SEND | SPEED                                                    |
+|------|----------------------------------------------------------|
+| `+`  | Double it, up to 128x                                    |
+| `-`  | Halve it                                                 |
+| `m`  | As fast as the board can                                 |
+| `n`  | Back to normal, and save the state                       |
+| `?`  | Show the selected speed and the one that is really reached |
+
+The pet gets hungry, falls asleep and can die faster too, and its clock runs ahead. The speed goes back to normal at power on and when a battle starts on the link prong.
+
+The pet can also be kept in a backup, for example when it is ready to battle:
+
+| SEND | ACTION                                                              |
+|------|---------------------------------------------------------------------|
+| `B`  | Save the pet and make a backup of it, replacing the previous backup |
+| `R`  | Replace the current pet with the backup, at normal speed            |
+
+The backup can be restored as often as needed. Only another `B` or erasing the flash replaces it, starting over with a new egg does not.
+
+Send `L` to switch the link test on or off. It shows what is connected to the link prong: `OPEN` (nothing), `GROUND` or `DEVICE` (another pet, at about 2 V), and after each exchange in the battle screen, the packets seen on the line. It also shows the voltage of a high level from both sides, as far as the chip can measure it (about 2.5 V or more), and how long the line was pushed up for it.
 
 ### Case
 
